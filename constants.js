@@ -13,7 +13,8 @@ module.exports = {
     VALID_CLIENT_ID_SECRET_PAIRS: {
         // 'Key' is the client ID, 'Value' is the client secret
         'REDACTED_CLIENT_ID': 'REDACTED_CLIENT_SECRET', // Possibly WiiU exclusive?
-        'REDACTED_CLIENT_ID': 'REDACTED_CLIENT_SECRET' // Possibly 3DS exclusive?
+        'REDACTED_CLIENT_ID': 'REDACTED_CLIENT_SECRET', // Possibly 3DS exclusive?
+        'REDACTED_CLIENT_ID': 'REDACTED_CLIENT_SECRET', // Possibly 3DS exclusive?
     },
     REGEX: {
         HEADER_FORMATS: {
