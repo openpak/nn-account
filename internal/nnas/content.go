@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// timezonesJSON is Pretendo's table: country -> language -> zones, as the consoles list them.
+// timezonesJSON maps ISO country -> language -> IANA time zones (generated from system tzdata, <=32 per country for Wii U).
 //
 //go:embed timezones.json
 var timezonesJSON []byte
