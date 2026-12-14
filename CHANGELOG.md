@@ -6,11 +6,12 @@ of truth; this file is the readable summary.
 Note: the early history below is the upstream project (Pretendo Juxt-Server etc.);
 OpenPak work starts at the port/fork commit.
 
-## Unreleased
+## v0.19.2 - 2026-12-14
 
-- NASC: verify `"3ds"` adapter credentials in `verifyConsoleOwnership` alongside `"wiiu"` and the NEX password.
+- NASC: verify `"3ds"` adapter credentials in `verifyConsoleOwnership` alongside `"wiiu"` and the NEX password (`dc40d9d`).
 - NASC: persist newly proven `devices` rows on first login (with `SQLSTATE 23505` race fallback to `LinkDeviceToPID`) so subsequent `SVCLOC` or passwordless `LOGIN` requests recognize the console/emulator device.
 - NASC & store: normalize hex IDs case-insensitively (`title_ids` matching via `UPPER(tid) = UPPER($1)` and `strings.EqualFold` on `gameServerID`) and fall back to `GetServerByGameServerID` for title `0004013000003202` / GSID `00003200`.
+- CI/build: pin workflow build inputs and make GitHub Actions workflow permissions explicit (`e746a04`).
 
 ## v0.19.0 - 2026-11-05
 
