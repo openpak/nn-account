@@ -55,7 +55,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closeStore(pool.Close)
 	if err := store.Migrate(ctx, pool); err != nil {
 		return err
 	}
@@ -136,10 +136,8 @@ func run() error {
 		}
 	}
 	stop()
-	grpcSrv.GracefulStop()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return httpSrv.Shutdown(shutdownCtx)
+	drain(6*time.Second, grpcSrv, httpSrv)
+	return nil
 }
 
 // eventLoop polls core invalidation events and applies them locally with

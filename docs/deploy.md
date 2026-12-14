@@ -38,3 +38,9 @@ Erased: all tokens of the account's PIDs, NEX accounts (password, friend code), 
 PNID's name, Mii, password cache and profile fields. Kept: the PNID row itself, anonymised (`deleted-<pid>`, nil
 owner), so the PID is never reissued. Run it after nn-friends and nn-juxtaposition, which resolve PIDs through
 this service. The `account_deleted` event repeats the erase from the PNID table.
+
+## Process termination
+
+Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
+Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+Check the service logs before retrying interrupted writes.
