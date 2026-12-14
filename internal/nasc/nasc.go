@@ -8,7 +8,9 @@ import (
 	crand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -17,9 +19,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	accountv1 "github.com/openpak/account-api/openpak/account/v1"
 	"openpak/nn-account/internal/cert"
 	"openpak/nn-account/internal/clientid"
 	"openpak/nn-account/internal/coreclient"
@@ -27,14 +29,125 @@ import (
 	"openpak/nn-account/internal/store"
 )
 
+type backend struct {
+	getNEXAccountByPID func(ctx context.Context, pid int64) (*store.NEXAccount, error)
+	getPNIDByPID       func(ctx context.Context, pid int64) (*store.PNID, error)
+	getAccount         func(ctx context.Context, accountID string) (*accountv1.GetAccountResponse, error)
+	verifyCred         func(ctx context.Context, ns, accountID, secret string) (*accountv1.VerifyAdapterCredentialResponse, error)
+	getDeviceByHash    func(ctx context.Context, hash string) (*store.Device, error)
+	insertDevice       func(ctx context.Context, d *store.Device) error
+	linkDeviceToPID    func(ctx context.Context, hash string, pid int64) error
+	createProvisional  func(ctx context.Context, password, fcdcertHash, model, serial, environment, macHash string, hasDevice bool) (int64, error)
+	getServerByTitleID func(ctx context.Context, titleID, accessMode string) (*store.Server, error)
+	getServerByGSID    func(ctx context.Context, gameServerID, accessMode string) (*store.Server, error)
+	insertNEXToken     func(ctx context.Context, rawToken, gameServerID string, pid, titleID int64, issued, expires time.Time, client, os string) error
+	insertSvcToken     func(ctx context.Context, rawToken, clientID string, pid, titleID int64, issued, expires time.Time) error
+}
+
+func defaultBackend(pool *pgxpool.Pool, core *coreclient.Client) backend {
+	return backend{
+		getNEXAccountByPID: func(ctx context.Context, pid int64) (*store.NEXAccount, error) {
+			return store.GetNEXAccountByPID(ctx, pool, pid)
+		},
+		getPNIDByPID: func(ctx context.Context, pid int64) (*store.PNID, error) {
+			return store.GetPNIDByPID(ctx, pool, pid)
+		},
+		getAccount: func(ctx context.Context, accountID string) (*accountv1.GetAccountResponse, error) {
+			return core.GetAccount(ctx, accountID)
+		},
+		verifyCred: func(ctx context.Context, ns, accountID, secret string) (*accountv1.VerifyAdapterCredentialResponse, error) {
+			return core.VerifyAdapterCredential(ctx, ns, accountID, secret)
+		},
+		getDeviceByHash: func(ctx context.Context, hash string) (*store.Device, error) {
+			return store.GetDeviceByCertHash(ctx, pool, hash)
+		},
+		insertDevice: func(ctx context.Context, d *store.Device) error {
+			return store.InsertDevice(ctx, pool, d)
+		},
+		linkDeviceToPID: func(ctx context.Context, hash string, pid int64) error {
+			return store.LinkDeviceToPID(ctx, pool, hash, pid)
+		},
+		createProvisional: func(ctx context.Context, password, fcdcertHash, model, serial, environment, macHash string, hasDevice bool) (int64, error) {
+			newPID, err := store.GeneratePID(ctx, pool)
+			if err != nil {
+				return 0, err
+			}
+			friendCode := FriendCodeForPID(newPID)
+			if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+				if err := store.InsertProvisionalNEXAccount(ctx, tx, newPID, password, "3ds", friendCode); err != nil {
+					return err
+				}
+				if !hasDevice {
+					return store.InsertDevice(ctx, tx, &store.Device{
+						FcdcCertHash: fcdcertHash, Model: model, Serial: serial,
+						Environment: environment, MacHash: macHash,
+						LinkedPIDs: []int64{newPID},
+					})
+				}
+				return store.LinkDeviceToPID(ctx, tx, fcdcertHash, newPID)
+			}); err != nil {
+				return 0, err
+			}
+			return newPID, nil
+		},
+		getServerByTitleID: func(ctx context.Context, titleID, accessMode string) (*store.Server, error) {
+			return store.GetServerByTitleID(ctx, pool, titleID, accessMode)
+		},
+		getServerByGSID: func(ctx context.Context, gameServerID, accessMode string) (*store.Server, error) {
+			return store.GetServerByGameServerID(ctx, pool, gameServerID, accessMode)
+		},
+		insertNEXToken: func(ctx context.Context, rawToken, gameServerID string, pid, titleID int64, issued, expires time.Time, client, os string) error {
+			return store.InsertNEXToken(ctx, pool, rawToken, gameServerID, pid, titleID, issued, expires, client, os)
+		},
+		insertSvcToken: func(ctx context.Context, rawToken, clientID string, pid, titleID int64, issued, expires time.Time) error {
+			return store.InsertIndependentServiceToken(ctx, pool, rawToken, clientID, pid, titleID, issued, expires)
+		},
+	}
+}
+
 // Server provides what NASC needs from the HTTP layer.
 type Server struct {
 	pool *pgxpool.Pool
 	core *coreclient.Client
+	be   backend
 }
 
 func New(pool *pgxpool.Pool, core *coreclient.Client) *Server {
-	return &Server{pool: pool, core: core}
+	return &Server{pool: pool, core: core, be: defaultBackend(pool, core)}
+}
+
+func newWithBackend(be backend) *Server {
+	return &Server{be: be}
+}
+
+func (s *Server) verifyConsoleOwnership(ctx context.Context, accountID, password, nexPassword string) bool {
+	if s.be.verifyCred != nil {
+		for _, ns := range []string{"3ds", "wiiu"} {
+			if vc, verr := s.be.verifyCred(ctx, ns, accountID, password); verr == nil && vc.GetValid() && vc.GetStatus() == 1 {
+				return true
+			}
+		}
+	}
+	return nexPassword != "" && subtle.ConstantTimeCompare([]byte(password), []byte(nexPassword)) == 1
+}
+
+func (s *Server) resolveServer(ctx context.Context, titleID, gameServerID, accessMode string) (*store.Server, error) {
+	server, err := s.be.getServerByTitleID(ctx, titleID, accessMode)
+	if err == nil {
+		return server, nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) && titleID == "0004013000003202" && gameServerID == "00003200" {
+		for _, mode := range store.AccessModeOrder(accessMode) {
+			srv, gerr := s.be.getServerByGSID(ctx, "00003200", mode)
+			if gerr == nil {
+				return srv, nil
+			}
+			if !errors.Is(gerr, pgx.ErrNoRows) {
+				return nil, gerr
+			}
+		}
+	}
+	return nil, err
 }
 
 // ServeHTTP handles POST /ac.
@@ -55,9 +168,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fcdcert := nintendoDecodeBytes(p.Get("fcdcert"))
 	serial := nintendoDecode(p.Get("csnum"))
 	macAddress := strings.ToLower(nintendoDecode(p.Get("macadr")))
-	titleID := nintendoDecode(p.Get("titleid"))
+	titleID := strings.ToUpper(nintendoDecode(p.Get("titleid")))
 	environment := nintendoDecode(p.Get("servertype"))
-	gameServerID := nintendoDecode(p.Get("gameid"))
+	gameServerID := strings.ToUpper(nintendoDecode(p.Get("gameid")))
 
 	macHash := sha256Base64([]byte(macAddress))
 	fcdcertHash := sha256Base64(fcdcert)
@@ -102,7 +215,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 	ownershipProven := false
 	if pid > 0 {
-		nexAccount, err = store.GetNEXAccountByPID(ctx, s.pool, pid)
+		nexAccount, err = s.be.getNEXAccountByPID(ctx, pid)
 		if err != nil || nexAccount.AccessLevel < 0 {
 			// 102: device/account rejected (upstream TODO: account-ban code)
 			s.writeError(w, "102")
@@ -110,22 +223,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Fail-closed: the owning identity must be active (PRD §7).
 		if nexAccount.OwningPID != nil {
-			pnid, err := store.GetPNIDByPID(ctx, s.pool, *nexAccount.OwningPID)
+			pnid, err := s.be.getPNIDByPID(ctx, *nexAccount.OwningPID)
 			if err != nil || pnid.Deleted {
 				s.writeError(w, "102")
 				return
 			}
-			acct, err := s.core.GetAccount(ctx, pnid.AccountID)
+			acct, err := s.be.getAccount(ctx, pnid.AccountID)
 			if err != nil || acct.GetStatus() != 1 {
 				s.writeError(w, "102")
 				return
 			}
 			// Ownership proof (review P1 #1): a claimed PID is not proof of
-			// ownership (FR-2/FR-3). A matching console credential wins;
-			// otherwise the device must already be linked to this PID.
+			// ownership (FR-2/FR-3). A matching console credential (in "3ds"
+			// or "wiiu" namespace, or the NEX password) wins; otherwise the
+			// device must already be linked to this PID.
 			if password != "" {
-				vc, verr := s.core.VerifyAdapterCredential(ctx, "wiiu", pnid.AccountID, password)
-				if verr != nil || !vc.GetValid() || vc.GetStatus() != 1 {
+				if !s.verifyConsoleOwnership(ctx, pnid.AccountID, password, nexAccount.Password) {
 					s.writeError(w, "102")
 					return
 				}
@@ -136,7 +249,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// client-chosen password at registration; a matching passwd proves
 		// continued control.
 		if nexAccount.OwningPID == nil && password != "" {
-			if password != nexAccount.Password {
+			if subtle.ConstantTimeCompare([]byte(password), []byte(nexAccount.Password)) != 1 {
 				s.writeError(w, "102")
 				return
 			}
@@ -144,7 +257,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	device, _ := store.GetDeviceByCertHash(ctx, s.pool, fcdcertHash)
+	device, _ := s.be.getDeviceByHash(ctx, fcdcertHash)
 	if device != nil {
 		if device.AccessLevel < 0 {
 			s.writeError(w, "102")
@@ -157,7 +270,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// System-transfer edge case (upstream): append the PID.
-			if err := store.LinkDeviceToPID(ctx, s.pool, fcdcertHash, pid); err != nil {
+			if err := s.be.linkDeviceToPID(ctx, fcdcertHash, pid); err != nil {
 				s.writeError(w, "null")
 				return
 			}
@@ -166,40 +279,49 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, "150") // custom upstream code: serial mismatch
 			return
 		}
-	} else if pid > 0 && !ownershipProven {
-		// Unknown device claiming a PID with no credentials (review P1 #1).
-		s.writeError(w, "102")
-		return
+	} else if pid > 0 {
+		if !ownershipProven {
+			// Unknown device claiming a PID with no credentials (review P1 #1).
+			s.writeError(w, "102")
+			return
+		}
+		// Persist the newly proven device so subsequent SVCLOC or
+		// passwordless LOGIN requests from the same console/emulator recognize it.
+		d := &store.Device{
+			FcdcCertHash: fcdcertHash, Model: model, Serial: serial,
+			Environment: environment, MacHash: macHash,
+			LinkedPIDs: []int64{pid},
+		}
+		if err := s.be.insertDevice(ctx, d); err != nil {
+			if store.IsUniqueViolation(err) {
+				// Concurrent first LOGIN from the same device raced on fcdcert_hash;
+				// link cleanly instead of failing with "null".
+				if lerr := s.be.linkDeviceToPID(ctx, fcdcertHash, pid); lerr == nil {
+					device = d
+				} else {
+					s.writeError(w, "null")
+					return
+				}
+			} else {
+				s.writeError(w, "null")
+				return
+			}
+		} else {
+			device = d
+		}
 	}
 
 	// Device-only registration flow for the account settings title
 	// (0004013000003202): creates a provisional NEX identity (FR-2). The
 	// record is never treated as a user identity until explicitly claimed.
 	if titleID == "0004013000003202" && password != "" && pid == 0 && uidHmac == "" {
-		newPID, err := store.GeneratePID(ctx, s.pool)
+		newPID, err := s.be.createProvisional(ctx, password, fcdcertHash, model, serial, environment, macHash, device != nil)
 		if err != nil {
 			s.writeError(w, "151")
 			return
 		}
-		friendCode := FriendCodeForPID(newPID)
-		if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-			if err := store.InsertProvisionalNEXAccount(ctx, tx, newPID, password, "3ds", friendCode); err != nil {
-				return err
-			}
-			if device == nil {
-				return store.InsertDevice(ctx, tx, &store.Device{
-					FcdcCertHash: fcdcertHash, Model: model, Serial: serial,
-					Environment: environment, MacHash: macHash,
-					LinkedPIDs: []int64{newPID},
-				})
-			}
-			return store.LinkDeviceToPID(ctx, tx, fcdcertHash, newPID)
-		}); err != nil {
-			s.writeError(w, "151")
-			return
-		}
 		pid = newPID
-		if nexAccount, err = store.GetNEXAccountByPID(ctx, s.pool, pid); err != nil {
+		if nexAccount, err = s.be.getNEXAccountByPID(ctx, pid); err != nil {
 			s.writeError(w, "151")
 			return
 		}
@@ -211,12 +333,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Handler: resolve the server by title and dispatch the action.
-	server, err := store.GetServerByTitleID(ctx, s.pool, titleID, nexAccount.ServerAccessLevel)
+	server, err := s.resolveServer(ctx, titleID, gameServerID, nexAccount.ServerAccessLevel)
 	if err != nil || server.AESKey == "" {
 		s.writeError(w, "110")
 		return
 	}
-	if gameServerID != server.GameServerID {
+	if !strings.EqualFold(gameServerID, server.GameServerID) {
 		// Upstream 152: title needs custom patches (server found by title,
 		// but the requested game server ID differs).
 		s.writeError(w, "152")
@@ -243,7 +365,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) respondLogin(ctx context.Context, w http.ResponseWriter, server *store.Server, nexAccount *store.NEXAccount, titleID, ip string, port int32, client, os string) {
 	token := nintendoEncodeBytes(nintendoRandomBytes(112))
 	now := time.Now()
-	if err := store.InsertNEXToken(ctx, s.pool, token, server.GameServerID, nexAccount.PID,
+	if err := s.be.insertNEXToken(ctx, token, server.GameServerID, nexAccount.PID,
 		int64(parseHexUint64(titleID)), now, now.Add(time.Hour), client, os); err != nil {
 		s.writeError(w, "110")
 		return
@@ -263,7 +385,7 @@ func (s *Server) respondServiceToken(ctx context.Context, w http.ResponseWriter,
 		now.UnixMilli(), now.Add(24*time.Hour).UnixMilli())
 	token := nintendoEncodeBytes(full)
 	clientID := nintendoDecode(keyhash)
-	if err := store.InsertIndependentServiceToken(ctx, s.pool, token, clientID,
+	if err := s.be.insertSvcToken(ctx, token, clientID,
 		nexAccount.PID, int64(parseHexUint64(titleID)), now, now.Add(24*time.Hour)); err != nil {
 		s.writeError(w, "110")
 		return

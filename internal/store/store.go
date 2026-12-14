@@ -319,7 +319,7 @@ func GetServerByTitleID(ctx context.Context, q Querier, titleID, accessMode stri
 	modes := AccessModeOrder(accessMode)
 	for _, mode := range modes {
 		s, err := scanServer(q.QueryRow(ctx, `SELECT `+serverCols+` FROM servers
-			WHERE $1 = ANY(title_ids) AND access_mode=$2`, titleID, mode))
+			WHERE EXISTS (SELECT 1 FROM unnest(title_ids) AS tid WHERE UPPER(tid) = UPPER($1)) AND access_mode=$2`, titleID, mode))
 		if err == nil {
 			return s, nil
 		}

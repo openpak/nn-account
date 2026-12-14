@@ -308,5 +308,29 @@ func TestNASCOwnershipEnforcement(t *testing.T) {
 	if !strings.Contains(body, "returncd="+nenc("102")) {
 		t.Fatalf("wrong credential must be rejected: %d %s", code, body)
 	}
+
+	// New device claiming an existing PID with valid ownership persists the device
+	// so a subsequent passwordless SVCLOC succeeds, and 0004013000003202 + 00003200
+	// resolves the friends server row.
+	freshCert := make([]byte, 0x110)
+	freshCert[0] = 0x77
+	code, body = postNASC(t, nascSrv, map[string]string{
+		"action": nenc("LOGIN"), "fcdcert": nencBytes(freshCert), "csnum": nenc("CW111122223"),
+		"macadr": nenc(macadr), "titleid": nenc("0004013000003202"),
+		"servertype": nenc("prod"), "gameid": nenc("00003200"),
+		"userid": nenc(itoa(int(ownerPID))), "passwd": nenc(transformed),
+	})
+	if !strings.Contains(body, "returncd="+nenc("001")) {
+		t.Fatalf("friends 0004013000003202 LOGIN failed: %d %s", code, body)
+	}
+	code, body = postNASC(t, nascSrv, map[string]string{
+		"action": nenc("SVCLOC"), "fcdcert": nencBytes(freshCert), "csnum": nenc("CW111122223"),
+		"macadr": nenc(macadr), "titleid": nenc("0005000010143500"),
+		"servertype": nenc("prod"), "gameid": nenc("00003200"),
+		"userid": nenc(itoa(int(ownerPID))),
+	})
+	if !strings.Contains(body, "returncd="+nenc("007")) {
+		t.Fatalf("passwordless SVCLOC on newly persisted device failed: %d %s", code, body)
+	}
 	_ = v2
 }
