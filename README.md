@@ -16,7 +16,7 @@ OpenPak's Wii U/3DS Account Server.
 
 | Endpoint | What |
 | --- | --- |
-| NNAS HTTP | Console sign-in, tokens, registration, people lookup, admin time, email validation |
+| NNAS HTTP | Console sign-in, tokens, registration, people lookup, pre-link ID mapping, admin time, email validation |
 | gRPC `account.v2` | `GetUserData`, `GetNEXPassword`, `ExchangeNEXTokenForUserData` for nn-friends |
 
 ## Run

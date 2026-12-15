@@ -134,6 +134,16 @@ type PNIDName struct {
 	Username string
 }
 
+// LookupPNIDNames resolves a batch without fetching credentials or loading profiles.
+func LookupPNIDNames(ctx context.Context, pool *pgxpool.Pool, names []string, pids []int64) ([]PNIDName, error) {
+	rows, err := pool.Query(ctx, `SELECT pid, username FROM pnids WHERE NOT deleted
+ AND (LOWER(username) = ANY($1::text[]) OR pid = ANY($2::bigint[]))`, names, pids)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[PNIDName])
+}
+
 // ListPNIDNames is every live PNID's id and name.
 func ListPNIDNames(ctx context.Context, pool *pgxpool.Pool) ([]PNIDName, error) {
 	rows, err := pool.Query(ctx, `SELECT pid, username FROM pnids WHERE NOT deleted ORDER BY pid`)

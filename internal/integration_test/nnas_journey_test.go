@@ -334,8 +334,19 @@ func TestAdapterConsoleJourney(t *testing.T) {
 	mapped := httptest.NewRequest("GET", "/v1/api/admin/mapped_ids?input_type=pid&output_type=user_id&input="+pidStr, nil)
 	mappedRec := httptest.NewRecorder()
 	nnasSrv.ServeHTTP(mappedRec, mapped)
-	if !strings.Contains(mappedRec.Body.String(), "<user_id>testplayer1</user_id>") {
+	if mappedRec.Code != 200 || !strings.Contains(mappedRec.Body.String(), "<in_id>"+pidStr+"</in_id><out_id>testplayer1</out_id>") {
 		t.Fatalf("mapped_ids failed: %s", mappedRec.Body.String())
+	}
+
+	for _, tc := range []struct{ query, want string }{
+		{"input_type=user_id&output_type=pid&input=TestPlayer1,unknown,TestPlayer1", "<mapped_ids><mapped_id><in_id>testplayer1</in_id><out_id>" + pidStr + "</out_id></mapped_id><mapped_id><in_id>unknown</in_id><out_id></out_id></mapped_id><mapped_id><in_id>testplayer1</in_id><out_id>" + pidStr + "</out_id></mapped_id></mapped_ids>"},
+		{"input_type=pid&output_type=user_id&input=0", "<in_id>0</in_id><out_id></out_id>"},
+	} {
+		r := httptest.NewRecorder()
+		nnasSrv.ServeHTTP(r, httptest.NewRequest("GET", "/v1/api/admin/mapped_ids?"+tc.query, nil))
+		if r.Code != 200 || !strings.Contains(r.Body.String(), tc.want) {
+			t.Fatalf("mapped_ids: %d %s", r.Code, r.Body.String())
+		}
 	}
 
 	// --- 6a. Console deletion (FR-8 stage one; allowed from banned too)

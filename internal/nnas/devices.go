@@ -116,41 +116,80 @@ func (s *Server) handleDeletion(w http.ResponseWriter, r *http.Request, pnid *st
 	_, _ = w.Write([]byte(`<person><pid>` + strconv.FormatInt(pnid.PID, 10) + `</pid></person>`))
 }
 
-// handleMappedIDs ports GET /admin/mapped_ids (PID ↔ username resolution).
+// NNID Settings probes mapped_ids before sign-in. Missing IDs still need a
+// mapped_id element in their original position, with an empty out_id.
 func (s *Server) handleMappedIDs(w http.ResponseWriter, r *http.Request) {
-	inputType := r.URL.Query().Get("input_type")
-	outputType := r.URL.Query().Get("output_type")
-	input := r.URL.Query().Get("input")
-	if inputType == "" || outputType == "" || input == "" {
-		writeXMLErr(w, http.StatusBadRequest, "", "0002", "Invalid input")
+	q := r.URL.Query()
+	from, to, input := q.Get("input_type"), q.Get("output_type"), q.Get("input")
+	if from == "" || to == "" || input == "" {
+		writeXMLErr(w, http.StatusBadRequest, "Bad Request", "1600", "Unable to process request")
 		return
 	}
-	var pid int64
-	var username string
-	switch {
-	case inputType == "pid" && outputType == "user_id":
-		pid = parseInt64(input)
-		pnid, err := store.GetPNIDByPID(r.Context(), s.pool, pid)
+	var names, inputs []string
+	var pids []int64
+	for id := range strings.SplitSeq(input, ",") {
+		if id == "" {
+			continue
+		}
+		switch from {
+		case "user_id":
+			id = strings.ToLower(id)
+			names = append(names, id)
+		case "pid":
+			if pid, err := strconv.ParseInt(id, 10, 64); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+		inputs = append(inputs, id)
+	}
+	var matches []store.PNIDName
+	if (len(names) > 0 || len(pids) > 0) && (to == "pid" || to == "user_id") {
+		var err error
+		matches, err = store.LookupPNIDNames(r.Context(), s.pool, names, pids)
 		if err != nil {
-			writeXMLErr(w, http.StatusNotFound, "", "0008", "Not Found")
+			writeXMLErr(w, http.StatusInternalServerError, "", "0001", "Lookup failed")
 			return
 		}
-		username = pnid.Username
-	case inputType == "user_id" && outputType == "pid":
-		pnid, err := store.GetPNIDByUsername(r.Context(), s.pool, input)
-		if err != nil {
-			writeXMLErr(w, http.StatusNotFound, "", "0008", "Not Found")
-			return
-		}
-		pid, username = pnid.PID, pnid.Username
-	default:
-		writeXMLErr(w, http.StatusBadRequest, "", "0002", "Invalid input")
-		return
 	}
 	setNintendoHeaders(w)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`<mapped_ids><mapped_id><pid>` + strconv.FormatInt(pid, 10) +
-		`</pid><user_id>` + escapeXML(username) + `</user_id></mapped_id></mapped_ids>`))
+	_, _ = io.WriteString(w, xml.Header)
+	_ = xml.NewEncoder(w).Encode(mappedIDs(from, to, inputs, matches))
+}
+
+type mapping struct {
+	In  string `xml:"in_id"`
+	Out string `xml:"out_id"`
+}
+
+type mappingList struct {
+	XMLName xml.Name  `xml:"mapped_ids"`
+	Items   []mapping `xml:"mapped_id"`
+}
+
+func mappedIDs(from, to string, inputs []string, matches []store.PNIDName) mappingList {
+	outputs := make(map[string]string, len(matches))
+	for _, m := range matches {
+		pid := strconv.FormatInt(m.PID, 10)
+		key, value := pid, pid
+		if from == "user_id" {
+			key = strings.ToLower(m.Username)
+		}
+		if to == "user_id" {
+			value = m.Username
+		}
+		outputs[key] = value
+	}
+	result := mappingList{Items: make([]mapping, 0, len(inputs))}
+	for _, id := range inputs {
+		key := id
+		if from == "pid" {
+			if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+				key = strconv.FormatInt(n, 10)
+			}
+		}
+		result.Items = append(result.Items, mapping{In: id, Out: outputs[key]})
+	}
+	return result
 }
 
 // handleDeviceStatus ports GET /v1/api/devices/@current/status. Its use is unknown upstream too; an empty
@@ -164,9 +203,4 @@ func setNintendoHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.Header().Set("Server", "Nintendo 3DS (http)")
 	w.Header().Set("X-Nintendo-Date", strconv.FormatInt(time.Now().UnixMilli(), 10))
-}
-
-func parseInt64(s string) int64 {
-	v, _ := strconv.ParseInt(s, 10, 64)
-	return v
 }

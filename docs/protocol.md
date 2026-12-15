@@ -11,6 +11,15 @@
   adapter-credential domain; no password material is stored or verified here
 - Durable invalidation events from the core revoke local tokens (bans/unlinks)
 
+## Console ID lookup
+
+NNID Settings calls `GET /v1/api/admin/mapped_ids` before sign-in. Provide
+`input_type`, `output_type` (each `pid` or `user_id`) and a comma-separated
+`input`. Each nonempty item produces one `mapped_id` under `mapped_ids`, with
+`in_id` and `out_id` in request order. Input usernames are lowercased.
+Missing IDs produce HTTP 200 with an empty `out_id`. Missing parameters return
+HTTP 400 and a database failure returns HTTP 500. Keep query strings out of logs.
+
 ## Bans
 
 An account banned in the OpenPak admin is refused everywhere this adapter vouches for it

@@ -6,6 +6,10 @@ of truth; this file is the readable summary.
 Note: the early history below is the upstream project (Pretendo Juxt-Server etc.);
 OpenPak work starts at the port/fork commit.
 
+## v0.19.4 — 2026-12-15
+
+- Return ordered `in_id` and `out_id` pairs for NNID Settings lookups. Unknown IDs now return a successful empty mapping so clients can continue the pre-link check.
+
 ## v0.19.3 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
