@@ -20,6 +20,17 @@ NNID Settings calls `GET /v1/api/admin/mapped_ids` before sign-in. Provide
 Missing IDs produce HTTP 200 with an empty `out_id`. Missing parameters return
 HTTP 400 and a database failure returns HTTP 500. Keep query strings out of logs.
 
+## Diagnosing 3DS Friend List sign-in
+
+NASC uses HTTP 200 for both successful and rejected requests. Match the attempt
+time to the adapter log. A rejection includes the protocol code and a fixed reason.
+For example, `identity_missing` means no matching NEX identity was found, while
+`device_unproven` means an unknown device supplied no accepted proof.
+Code 102 alone cannot distinguish either case from a disabled account.
+`NASC friends login code=001` means the adapter issued a token. Check the
+friends service separately for the next stage. These log messages omit account
+IDs, device details, forms, tokens and credentials.
+
 ## Bans
 
 An account banned in the OpenPak admin is refused everywhere this adapter vouches for it

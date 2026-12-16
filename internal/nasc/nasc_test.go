@@ -3,6 +3,7 @@ package nasc
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -265,5 +266,41 @@ func TestNASCOwnershipNamespacesDevicePersistenceAndFallbacks(t *testing.T) {
 	code, body = postAC(srvRace, baseFields("1000001234", "0004000000030800", "00030800", "cacheHex3dsOrWiiu"))
 	if code != 200 || paramValue(body, "returncd") != "001" || linkCalls != 1 {
 		t.Fatalf("concurrent insert fallback failed: code=%d body=%q linkCalls=%d", code, body, linkCalls)
+	}
+}
+
+func TestFriendListRejectionsDoNotExposeIdentity(t *testing.T) {
+	var out strings.Builder
+	logger := log.Default()
+	old := logger.Writer()
+	logger.SetOutput(&out)
+	defer logger.SetOutput(old)
+	for _, tc := range []struct {
+		reason  string
+		account *store.NEXAccount
+	}{
+		{"identity_missing", nil},
+		{"identity_disabled", &store.NEXAccount{AccessLevel: -1}},
+		{"provisional_proof_failed", &store.NEXAccount{Password: "different"}},
+	} {
+		out.Reset()
+		state := fakeState{nexAccounts: make(map[int64]*store.NEXAccount)}
+		if tc.account != nil {
+			state.nexAccounts[1000001234] = tc.account
+		}
+		fields := baseFields("1000001234", "0004013000003202", "00003200", "synthetic-secret")
+		code, body := postAC(newWithBackend(state.backend()), fields)
+		if code != 200 || paramValue(body, "returncd") != "102" || strings.Contains(body, tc.reason) {
+			t.Fatalf("unexpected wire response for %s", tc.reason)
+		}
+		line := out.String()
+		if !strings.HasSuffix(line, "NASC rejected code=102 reason="+tc.reason+"\n") {
+			t.Fatal("missing reason", tc.reason)
+		}
+		for _, value := range fields {
+			if strings.Contains(line, value) || strings.Contains(line, nintendoDecode(value)) {
+				t.Fatal("form data in log")
+			}
+		}
 	}
 }

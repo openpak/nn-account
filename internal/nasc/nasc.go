@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -153,13 +154,13 @@ func (s *Server) resolveServer(ctx context.Context, titleID, gameServerID, acces
 // ServeHTTP handles POST /ac.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		s.writeError(w, "null")
+		s.writeError(w, "null", "form_invalid")
 		return
 	}
 	p := r.PostForm
 	for _, k := range []string{"action", "fcdcert", "csnum", "macadr", "titleid", "servertype", "gameid"} {
 		if p.Get(k) == "" {
-			s.writeError(w, "null") // Nintendo sends this for malformed input
+			s.writeError(w, "null", "required_field_missing") // Nintendo sends this for malformed input
 			return
 		}
 	}
@@ -188,23 +189,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if action != "LOGIN" && action != "SVCLOC" {
-		s.writeError(w, "null")
+		s.writeError(w, "null", "action_invalid")
 		return
 	}
 
 	// Certificate: structural parse always; crypto verification requires
 	// operator keys (see package cert).
 	if _, err := cert.Parse(fcdcert); err != nil {
-		s.writeError(w, "121")
+		s.writeError(w, "121", "certificate_invalid")
 		return
 	}
 	if !validNintendoMACAddress(macAddress) {
-		s.writeError(w, "null")
+		s.writeError(w, "null", "mac_invalid")
 		return
 	}
 	model := modelForSerial(serial)
 	if model == "" {
-		s.writeError(w, "null")
+		s.writeError(w, "null", "model_unknown")
 		return
 	}
 
@@ -216,21 +217,36 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ownershipProven := false
 	if pid > 0 {
 		nexAccount, err = s.be.getNEXAccountByPID(ctx, pid)
-		if err != nil || nexAccount.AccessLevel < 0 {
-			// 102: device/account rejected (upstream TODO: account-ban code)
-			s.writeError(w, "102")
+		if errors.Is(err, pgx.ErrNoRows) {
+			s.writeError(w, "102", "identity_missing")
+			return
+		}
+		if err != nil {
+			s.writeError(w, "102", "identity_lookup_failed")
+			return
+		}
+		if nexAccount.AccessLevel < 0 {
+			s.writeError(w, "102", "identity_disabled")
 			return
 		}
 		// Fail-closed: the owning identity must be active (PRD §7).
 		if nexAccount.OwningPID != nil {
 			pnid, err := s.be.getPNIDByPID(ctx, *nexAccount.OwningPID)
-			if err != nil || pnid.Deleted {
-				s.writeError(w, "102")
+			if err != nil {
+				s.writeError(w, "102", "owner_lookup_failed")
+				return
+			}
+			if pnid.Deleted {
+				s.writeError(w, "102", "owner_deleted")
 				return
 			}
 			acct, err := s.be.getAccount(ctx, pnid.AccountID)
-			if err != nil || acct.GetStatus() != 1 {
-				s.writeError(w, "102")
+			if err != nil {
+				s.writeError(w, "102", "core_lookup_failed")
+				return
+			}
+			if acct.GetStatus() != 1 {
+				s.writeError(w, "102", "owner_inactive")
 				return
 			}
 			// Ownership proof (review P1 #1): a claimed PID is not proof of
@@ -239,7 +255,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// device must already be linked to this PID.
 			if password != "" {
 				if !s.verifyConsoleOwnership(ctx, pnid.AccountID, password, nexAccount.Password) {
-					s.writeError(w, "102")
+					s.writeError(w, "102", "owner_proof_failed")
 					return
 				}
 				ownershipProven = true
@@ -250,39 +266,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// continued control.
 		if nexAccount.OwningPID == nil && password != "" {
 			if subtle.ConstantTimeCompare([]byte(password), []byte(nexAccount.Password)) != 1 {
-				s.writeError(w, "102")
+				s.writeError(w, "102", "provisional_proof_failed")
 				return
 			}
 			ownershipProven = true
 		}
 	}
 
-	device, _ := s.be.getDeviceByHash(ctx, fcdcertHash)
+	device, deviceErr := s.be.getDeviceByHash(ctx, fcdcertHash)
+	if deviceErr != nil && !errors.Is(deviceErr, pgx.ErrNoRows) {
+		log.Print("NASC device lookup failed")
+	}
 	if device != nil {
 		if device.AccessLevel < 0 {
-			s.writeError(w, "102")
+			s.writeError(w, "102", "device_disabled")
 			return
 		}
 		if pid > 0 && !store.ContainsPID(device.LinkedPIDs, pid) {
 			if !ownershipProven {
 				// Unknown device/PID pairing without credentials.
-				s.writeError(w, "102")
+				s.writeError(w, "102", "pairing_unproven")
 				return
 			}
 			// System-transfer edge case (upstream): append the PID.
 			if err := s.be.linkDeviceToPID(ctx, fcdcertHash, pid); err != nil {
-				s.writeError(w, "null")
+				s.writeError(w, "null", "device_link_failed")
 				return
 			}
 		}
 		if device.Serial != serial {
-			s.writeError(w, "150") // custom upstream code: serial mismatch
+			s.writeError(w, "150", "serial_mismatch") // custom upstream code: serial mismatch
 			return
 		}
 	} else if pid > 0 {
 		if !ownershipProven {
 			// Unknown device claiming a PID with no credentials (review P1 #1).
-			s.writeError(w, "102")
+			s.writeError(w, "102", "device_unproven")
 			return
 		}
 		// Persist the newly proven device so subsequent SVCLOC or
@@ -299,11 +318,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if lerr := s.be.linkDeviceToPID(ctx, fcdcertHash, pid); lerr == nil {
 					device = d
 				} else {
-					s.writeError(w, "null")
+					s.writeError(w, "null", "concurrent_link_failed")
 					return
 				}
 			} else {
-				s.writeError(w, "null")
+				s.writeError(w, "null", "device_insert_failed")
 				return
 			}
 		} else {
@@ -317,40 +336,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if titleID == "0004013000003202" && password != "" && pid == 0 && uidHmac == "" {
 		newPID, err := s.be.createProvisional(ctx, password, fcdcertHash, model, serial, environment, macHash, device != nil)
 		if err != nil {
-			s.writeError(w, "151")
+			s.writeError(w, "151", "registration_failed")
 			return
 		}
 		pid = newPID
 		if nexAccount, err = s.be.getNEXAccountByPID(ctx, pid); err != nil {
-			s.writeError(w, "151")
+			s.writeError(w, "151", "registration_lookup_failed")
 			return
 		}
 	}
 
 	if nexAccount == nil {
-		s.writeError(w, "null")
+		s.writeError(w, "null", "identity_required")
 		return
 	}
 
 	// Handler: resolve the server by title and dispatch the action.
 	server, err := s.resolveServer(ctx, titleID, gameServerID, nexAccount.ServerAccessLevel)
 	if err != nil || server.AESKey == "" {
-		s.writeError(w, "110")
+		s.writeError(w, "110", "server_unavailable")
 		return
 	}
 	if !strings.EqualFold(gameServerID, server.GameServerID) {
 		// Upstream 152: title needs custom patches (server found by title,
 		// but the requested game server ID differs).
-		s.writeError(w, "152")
+		s.writeError(w, "152", "game_id_mismatch")
 		return
 	}
 	if server.MaintenanceMode {
-		s.writeError(w, "101")
+		s.writeError(w, "101", "maintenance")
 		return
 	}
 	ip, port := server.ConnectInfo()
 	if action == "LOGIN" && port <= 0 && ip != "0.0.0.0" {
-		s.writeError(w, "110")
+		s.writeError(w, "110", "locator_invalid")
 		return
 	}
 
@@ -367,8 +386,11 @@ func (s *Server) respondLogin(ctx context.Context, w http.ResponseWriter, server
 	now := time.Now()
 	if err := s.be.insertNEXToken(ctx, token, server.GameServerID, nexAccount.PID,
 		int64(parseHexUint64(titleID)), now, now.Add(time.Hour), client, os); err != nil {
-		s.writeError(w, "110")
+		s.writeError(w, "110", "login_token_failed")
 		return
+	}
+	if titleID == "0004013000003202" {
+		log.Print("NASC friends login code=001")
 	}
 	writeParams(w, map[string]string{
 		"locator":  nintendoEncode(ip + ":" + strconv.Itoa(int(port))),
@@ -387,7 +409,7 @@ func (s *Server) respondServiceToken(ctx context.Context, w http.ResponseWriter,
 	clientID := nintendoDecode(keyhash)
 	if err := s.be.insertSvcToken(ctx, token, clientID,
 		nexAccount.PID, int64(parseHexUint64(titleID)), now, now.Add(24*time.Hour)); err != nil {
-		s.writeError(w, "110")
+		s.writeError(w, "110", "service_token_failed")
 		return
 	}
 	writeParams(w, map[string]string{
@@ -400,7 +422,10 @@ func (s *Server) respondServiceToken(ctx context.Context, w http.ResponseWriter,
 	})
 }
 
-func (s *Server) writeError(w http.ResponseWriter, code string) {
+// These labels are fixed at each call site. Never log the form, identities,
+// credentials, certificate, or a backend error that may contain input.
+func (s *Server) writeError(w http.ResponseWriter, code, reason string) {
+	log.Printf("NASC rejected code=%s reason=%s", code, reason)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	retry := "1"
